@@ -255,6 +255,20 @@
     </div>
   </div>
 
+  <!-- Ontology Knowledge Graph -->
+  <div class="panel" style="margin-bottom:16px;">
+    <div class="panel-head">
+      <span class="panel-title">🕸️ Momentum Rotation Ontology Graph</span>
+      <span class="mono" style="font-size:10px;color:var(--muted);" id="ontologyRegime">Loading...</span>
+    </div>
+    <div class="panel-body">
+      <div id="ontologyGraphContainer" style="width:100%;overflow-x:auto;"></div>
+      <div id="ontologyInspector" class="mono" style="margin-top:10px;padding:10px 12px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);font-size:12px;color:#cbd5e1;">
+        Click any node in the ontology graph to inspect live SMA50, 40d Momentum, and Risk-Adjusted Score.
+      </div>
+    </div>
+  </div>
+
   <!-- Screening Funnel & Criteria Proximity for Near-Misses -->
   <div class="grid-main">
     <div class="panel">
@@ -660,16 +674,92 @@
     }
   }
 
+  async function loadOntology() {
+    try {
+      const res = await fetch("/api/ontology?token=" + encodeURIComponent(TOKEN));
+      if (!res.ok) return;
+      const data = await res.json();
+      const regimeEl = document.getElementById("ontologyRegime");
+      if (regimeEl) {
+        regimeEl.textContent = `${data.regime} · Held: ${data.active_ticker || "CASH"} (${data.days_held || 0}/20d)`;
+      }
+      renderOntologyGraph(data);
+    } catch (e) {
+      console.warn("Ontology load failed:", e);
+    }
+  }
+
+  function renderOntologyGraph(data) {
+    const container = document.getElementById("ontologyGraphContainer");
+    if (!container || !data || !data.nodes) return;
+    const nodeMap = {};
+    data.nodes.forEach(n => { nodeMap[n.id] = n; });
+
+    const colorMap = {
+      held: { fill: "rgba(245, 158, 11, 0.22)", stroke: "#f59e0b", text: "#fde68a" },
+      eligible: { fill: "rgba(16, 185, 129, 0.18)", stroke: "#10b981", text: "#a7f3d0" },
+      on: { fill: "rgba(16, 185, 129, 0.22)", stroke: "#10b981", text: "#6ee7b7" },
+      safe: { fill: "rgba(56, 189, 248, 0.16)", stroke: "#38bdf8", text: "#bae6fd" },
+      sector: { fill: "rgba(148, 163, 184, 0.12)", stroke: "#64748b", text: "#cbd5e1" },
+      off: { fill: "rgba(239, 68, 68, 0.12)", stroke: "#ef4444", text: "#fca5a5" }
+    };
+
+    let svg = `<svg viewBox="0 0 880 355" width="100%" style="min-width:680px;max-height:360px;display:block;">`;
+    // Edges
+    (data.edges || []).forEach(e => {
+      const a = nodeMap[e.from], b = nodeMap[e.to];
+      if (!a || !b) return;
+      const stroke = e.active ? "#f59e0b" : "rgba(148,163,184,0.28)";
+      const sw = e.active ? "2.6" : "1.2";
+      const dash = e.active ? "" : "stroke-dasharray=\"4,4\"";
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      svg += `<line x1="${a.x}" y1="${a.y + 18}" x2="${b.x}" y2="${b.y - 18}" stroke="${stroke}" stroke-width="${sw}" ${dash} />`;
+      svg += `<text x="${mx}" y="${my}" fill="${e.active ? '#fbbf24' : '#64748b'}" font-size="9" text-anchor="middle" font-family="monospace">${e.label}</text>`;
+    });
+
+    // Nodes
+    data.nodes.forEach(n => {
+      const c = colorMap[n.status] || colorMap.sector;
+      const w = n.type === "macro" ? 210 : (n.type === "sector" ? 130 : 104);
+      const h = n.type === "asset" ? 54 : 38;
+      const sub = n.type === "asset"
+        ? (n.score > -900 ? `Sc:${n.score >= 0 ? '+' : ''}${n.score} | ${n.mom_pct >= 0 ? '+' : ''}${n.mom_pct}%` : "Safe Harbor")
+        : n.type.toUpperCase();
+      svg += `<g class="ont-node" data-id="${n.id}" style="cursor:pointer;">
+        <rect x="${n.x - w/2}" y="${n.y - h/2}" width="${w}" height="${h}" rx="10" fill="${c.fill}" stroke="${c.stroke}" stroke-width="${n.is_held ? 2.5 : 1.5}" />
+        <text x="${n.x}" y="${n.y - (n.type === 'asset' ? 5 : 2)}" fill="${c.text}" font-size="12" font-weight="700" text-anchor="middle" font-family="monospace">${n.label}${n.is_held ? ' ★' : ''}</text>
+        <text x="${n.x}" y="${n.y + (n.type === 'asset' ? 14 : 12)}" fill="#94a3b8" font-size="9.5" text-anchor="middle" font-family="monospace">${sub}</text>
+      </g>`;
+    });
+    svg += `</svg>`;
+    container.innerHTML = svg;
+
+    container.querySelectorAll(".ont-node").forEach(el => {
+      el.addEventListener("click", () => {
+        const n = nodeMap[el.getAttribute("data-id")];
+        const insp = document.getElementById("ontologyInspector");
+        if (!n || !insp) return;
+        if (n.type === "asset") {
+          insp.innerHTML = `<strong>${n.label}</strong> ${n.is_held ? '★ (CURRENTLY HELD)' : ''} — Close: $${n.close} | SMA50: $${n.sma50} | 40d Mom: ${n.mom_pct >= 0 ? '+' : ''}${n.mom_pct}% | Score: ${n.score} | <em>${n.detail}</em>`;
+        } else {
+          insp.innerHTML = `<strong>${n.label}</strong> (${n.type.toUpperCase()}) — <em>${n.detail}</em>`;
+        }
+      });
+    });
+  }
+
   document.getElementById("saveSettingsBtn").addEventListener("click", saveSettings);
   document.getElementById("refreshBtn").addEventListener("click", () => {
     loadSummary();
     loadSettings();
+    loadOntology();
   });
 
   setupTimeframeButtons();
   loadSummary();
   loadSettings();
-  setInterval(() => loadSummary(STATE.timeframe), REFRESH_MS);
+  loadOntology();
+  setInterval(() => { loadSummary(STATE.timeframe); loadOntology(); }, REFRESH_MS);
 })();
 </script>
 </body>
