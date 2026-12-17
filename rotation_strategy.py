@@ -21,9 +21,21 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
+from trade_logger import trade_logger
+from ontology_regime import (
+    DEFENSIVE_UNIVERSE,
+    MACRO_TICKERS,
+    OFFENSIVE_SECTOR_UNIVERSE,
+    apply_ontology_adjustment,
+    evaluate_macro_regime,
+    select_defensive_asset,
+)
+
 logger = logging.getLogger("StockReporter")
 
-SIGNAL_UNIVERSE = ["TQQQ", "SOXL", "NVDA", "PLTR", "TSLA"]
+OFFENSIVE_UNIVERSE = ["TQQQ", "SOXL", "NVDA", "PLTR", "TSLA"] + OFFENSIVE_SECTOR_UNIVERSE
+SIGNAL_UNIVERSE = OFFENSIVE_UNIVERSE
+DOWNLOAD_UNIVERSE = list(dict.fromkeys(OFFENSIVE_UNIVERSE + DEFENSIVE_UNIVERSE + MACRO_TICKERS))
 SMA_TREND_WINDOW = 50
 MOM_LOOKBACK_DAYS = 40
 VOL_LOOKBACK_DAYS = 20
@@ -61,9 +73,11 @@ def _save_state(state: Dict, state_file: str = STATE_FILE) -> None:
     os.replace(path, state_file)
 
 
-def compute_leader_signals(prices: pd.DataFrame) -> Dict[str, Dict]:
+def compute_leader_signals(prices: pd.DataFrame, regime_info: Optional[Dict] = None) -> Dict[str, Dict]:
     """Compute SMA(50) trend filter and 40d risk-adjusted momentum for each asset."""
     signals: Dict[str, Dict] = {}
+    force_risk_off = bool(regime_info and regime_info.get("force_risk_off"))
+
     for ticker in SIGNAL_UNIVERSE:
         if ticker not in prices.columns:
             signals[ticker] = {"eligible": False, "score": -999.0, "reason": "Missing price history"}
@@ -80,13 +94,16 @@ def compute_leader_signals(prices: pd.DataFrame) -> Dict[str, Dict]:
         mom_pct = ((close / prev_lb) - 1.0) * 100.0 if prev_lb > 0 else 0.0
         vol_pct = float(s.pct_change().iloc[-VOL_LOOKBACK_DAYS:].std() * 100.0)
         vol_denom = max(vol_pct, 0.5)
-        score = mom_pct / vol_denom
+        base_score = mom_pct / vol_denom
+        score = apply_ontology_adjustment(ticker, base_score, regime_info)
 
         above_sma50 = close > sma50
         positive_mom = mom_pct > 0.0
-        eligible = above_sma50 and positive_mom
+        eligible = (not force_risk_off) and above_sma50 and positive_mom
 
-        if not above_sma50:
+        if force_risk_off:
+            reason = f"VIX Crash Guard (VIX {regime_info.get('vix', 0):.1f} > 28)"
+        elif not above_sma50:
             reason = f"Below SMA50 (${close:.2f} <= ${sma50:.2f})"
         elif not positive_mom:
             reason = f"Negative 40d Mom ({mom_pct:+.1f}%)"
@@ -105,13 +122,23 @@ def compute_leader_signals(prices: pd.DataFrame) -> Dict[str, Dict]:
     return signals
 
 
-def select_top_leader(signals: Dict[str, Dict]) -> Tuple[Optional[str], float]:
-    """Return (best_ticker, best_score) among eligible leaders, or (None, -999.0) for 100% Cash."""
+def select_top_leader(
+    signals: Dict[str, Dict],
+    prices: Optional[pd.DataFrame] = None,
+    regime_info: Optional[Dict] = None,
+) -> Tuple[Optional[str], float]:
+    """Return (best_ticker, best_score) among eligible leaders, or defensive safe-haven / None for 100% Cash."""
     eligible = [(t, d["score"]) for t, d in signals.items() if d.get("eligible")]
-    if not eligible:
-        return None, -999.0
-    eligible.sort(key=lambda x: x[1], reverse=True)
-    return eligible[0]
+    if eligible:
+        eligible.sort(key=lambda x: x[1], reverse=True)
+        return eligible[0]
+
+    if prices is not None:
+        def_ticker, _ = select_defensive_asset(prices)
+        if def_ticker is not None:
+            return def_ticker, 0.0
+
+    return None, -999.0
 
 
 async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE) -> None:
@@ -128,7 +155,7 @@ async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE) -> None:
 
     try:
         df = await asyncio.to_thread(
-            yf.download, SIGNAL_UNIVERSE, period="6mo", auto_adjust=True, progress=False
+            yf.download, DOWNLOAD_UNIVERSE, period="6mo", auto_adjust=True, progress=False
         )
     except Exception as e:
         msg = f"⚠️ [Momentum Rotation] Market data download failed: {e}"
@@ -142,8 +169,9 @@ async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE) -> None:
     if len(prices) and prices.index[-1].date() >= now_ny.date():
         prices = prices.iloc[:-1]
 
-    signals = compute_leader_signals(prices)
-    top_leader, top_score = select_top_leader(signals)
+    regime_info = evaluate_macro_regime(prices)
+    signals = compute_leader_signals(prices, regime_info=regime_info)
+    top_leader, top_score = select_top_leader(signals, prices=prices, regime_info=regime_info)
 
     active_ticker = st.get("active_ticker")
     days_held = int(st.get("trading_days_held", 0))
@@ -182,12 +210,18 @@ async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE) -> None:
     #    - Crash Guard: dropped below SMA50
     #    - Rebalance: >= 20 trading days held AND a different leader now ranks #1
     if active_ticker:
-        cur_sig = signals.get(active_ticker, {})
-        crash_guard_triggered = not cur_sig.get("eligible", False)
-        rebalance_switch = (days_held >= REBALANCE_TRADING_DAYS) and (top_leader != active_ticker)
+        if active_ticker in DEFENSIVE_UNIVERSE:
+            # Defensive safe-haven: exit immediately if offensive leader returns, or switch after 5d
+            offensive_ready = top_leader in OFFENSIVE_UNIVERSE
+            crash_guard_triggered = (top_leader != active_ticker) and (offensive_ready or top_leader is None or days_held >= 5)
+            rebalance_switch = False
+        else:
+            cur_sig = signals.get(active_ticker, {})
+            crash_guard_triggered = not cur_sig.get("eligible", False)
+            rebalance_switch = (days_held >= REBALANCE_TRADING_DAYS) and (top_leader != active_ticker)
 
         if crash_guard_triggered or rebalance_switch:
-            reason = "SMA50 Crash Guard" if crash_guard_triggered else f"20d Rebalance -> {top_leader or 'CASH'}"
+            reason = "Ontology Regime Switch" if crash_guard_triggered else f"20d Rebalance -> {top_leader or 'CASH'}"
             if dry_run:
                 actions.append(f"[DRY_RUN] SELL {active_ticker} ({reason})")
                 active_ticker = None
@@ -195,6 +229,19 @@ async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE) -> None:
             else:
                 sold = await toss.sell_market_order(active_ticker)
                 if sold:
+                    exit_price = await toss.get_realtime_price(active_ticker) or signals.get(active_ticker, {}).get("close", 0.0)
+                    entry_price = float(st.get("entry_price") or 0.0)
+                    entry_date = st.get("entry_date") or today
+                    if entry_price > 0 and exit_price > 0:
+                        trade_logger.record_trade_exit(
+                            ticker=active_ticker,
+                            entry_price=entry_price,
+                            exit_price=exit_price,
+                            highest_price=max(entry_price, exit_price),
+                            exit_reason=reason,
+                            entry_time=entry_date,
+                            exit_time=today,
+                        )
                     actions.append(f"SELL {active_ticker} ({reason})")
                     active_ticker = None
                     days_held = 0
@@ -239,6 +286,7 @@ async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE) -> None:
     ranked = sorted(signals.items(), key=lambda kv: kv[1].get("score", -999.0), reverse=True)
     lines = [
         f"⚡ [Momentum Leader Rotation] {today}",
+        f"• Macro Regime: {regime_info['regime']} (VIX: {regime_info['vix']:.1f}, SPY>SMA50: {regime_info['spy_above_sma50']})",
         f"• Equity: ${equity:.2f} | Cash: ${cash:.2f} | DD: {dd_pct:.1f}%",
         f"• Holding: {active_ticker or '100% CASH'} ({days_held}/{REBALANCE_TRADING_DAYS}d)",
         f"• Top Leader: {top_leader or 'CASH (Risk-Off)'}",
