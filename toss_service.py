@@ -2,11 +2,20 @@
 import aiohttp
 import logging
 import json
+import os
 import uuid
 from typing import Optional
 from broker import BaseBroker
 
 logger = logging.getLogger("StockReporter")
+
+
+def _dry_run_blocks(order: str) -> bool:
+    """모의 모드에서는 어느 코드 경로에서 호출해도 실주문을 보내지 않는다."""
+    if os.getenv("ROTATION_DRY_RUN", "1") == "0":
+        return False
+    logger.warning(f"🧪 [DRY RUN] Blocked real order: {order}")
+    return True
 
 
 class TossInvestService(BaseBroker):
@@ -210,6 +219,8 @@ class TossInvestService(BaseBroker):
 
     async def buy_market_order(self, ticker: str, budget_usd: float) -> bool:
         """[강화된 로직] 소수점 매수 시도 -> 제한 시 정수 주문 자동 전환"""
+        if _dry_run_blocks(f"BUY {ticker}"):
+            return False
         price = await self.get_realtime_price(ticker)
         if not price or price <= 0:
             return False
@@ -268,6 +279,8 @@ class TossInvestService(BaseBroker):
 
     async def sell_market_order(self, ticker: str) -> bool:
         """[공식 규격 반영] 보유 수량 조회 후 정확한 수량으로 매도"""
+        if _dry_run_blocks(f"SELL {ticker}"):
+            return False
         sellable_qty = await self.get_sellable_quantity(ticker)
         if sellable_qty is None:
             logger.error("❌ 매도 가능 수량 조회에 실패했습니다. 주문을 보내지 않습니다.")

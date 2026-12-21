@@ -98,7 +98,7 @@ async def run_dashboard_only(host: str, port: int):
     """Starts standalone dashboard server."""
     logger.info(f"📊 Running standalone dashboard server at http://{host}:{port}")
     app = create_dashboard_app()
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, host, port)
     await site.start()

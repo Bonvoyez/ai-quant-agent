@@ -22,8 +22,11 @@ from quant_rules import (
     select_long_term_core_candidate,
     select_swing_trend_candidate,
 )
+from rotation_strategy import enforce_daily_loss_limit as enforce_rotation_loss_limit
 from rotation_strategy import run_daily_cycle as run_rotation_daily_cycle
+from trend_paper import run_paper_cycle as run_trend_paper_cycle
 from breakout_strategy import BreakoutStrategyRunner
+from leverage_strategy import run_daily_cycle as run_leverage_daily_cycle
 from market_calendar import is_trading_day
 from utils import atomic_write
 
@@ -114,6 +117,9 @@ class DailyScheduler:
         self.active_trades_file = "active_trades.json"
         self.active_trades = self._load_active_trades()
         self._last_reconciliation_at: Optional[datetime] = None
+        self._last_loss_check_at: Optional[datetime] = None
+        self._last_trend_paper_at: Optional[datetime] = None
+        self._trend_paper_date = None
 
         self.cumulative_lessons = (
             "초기 상태: 중소형주 위주의 모멘텀 트레이딩. "
@@ -530,6 +536,19 @@ class DailyScheduler:
     # 메인 루프
     # ------------------------------------------------------------------
 
+    async def _run_trend_paper(self, now_ny: datetime, is_trading: bool) -> None:
+        """추세 바스켓 모의 매매. 주문이 없어서 전략 모드·일시정지와 무관하게 하루 한 번 돈다."""
+        if not is_trading or now_ny.hour < 10 or self._trend_paper_date == now_ny.date():
+            return
+        if self._last_trend_paper_at and now_ny - self._last_trend_paper_at < timedelta(hours=1):
+            return
+        self._last_trend_paper_at = now_ny
+        try:
+            await run_trend_paper_cycle(self.telegram)
+            self._trend_paper_date = now_ny.date()
+        except Exception:
+            logger.exception("Trend basket paper cycle failed; retrying in an hour")
+
     async def run(self) -> None:
         TOSS_FEE_RATE = 0.001
 
@@ -609,43 +628,95 @@ class DailyScheduler:
                 # 2. 미국 공휴일(Holidays): market_calendar를 통해 주말 및 공식 10대 휴장일(신정, MLK,
                 #    프레지던츠데이, 굿프라이데이, 메모리얼데이, 준틴스, 독립기념일, 노동절, 추수감사절,
                 #    크리스마스 등)을 자동 감지하여 휴장일에는 트리거하지 않고 안전하게 대기합니다.
+                await self._run_trend_paper(now_ny, is_trading)
+                user_settings = self.settings.load()
+                strategy_mode = str(user_settings.get("strategy_mode") or os.getenv("STRATEGY_MODE", "rotation")).lower()
+
+                if strategy_mode == "breakout":
+                    window_start = now_ny.replace(hour=9, minute=45, second=0, microsecond=0)
+                    window_end = now_ny.replace(hour=11, minute=30, second=0, microsecond=0)
+                    if is_trading and last_run_date != today_str:
+                        if now_ny >= window_end:
+                            logger.info("ℹ️ [Breakout Strategy] Intraday scan window (09:45-11:30 EST) closed with no entry today.")
+                            last_run_date = today_str
+                            continue
+                        if (
+                            now_ny >= window_start
+                            and not self.breakout_runner.active_positions
+                            and not self.breakout_runner.entry_block_reason()
+                        ):
+                            try:
+                                logger.info("🚀 [Breakout Strategy] Snowball v3 live runner scan triggered.")
+                                runner = self.breakout_runner
+                                candidates = await self.market.get_breakout_candidates_premarket() if hasattr(self.market, "get_breakout_candidates_premarket") else []
+                                if not candidates:
+                                    logger.warning("⚠️ [Breakout Scanner] Candidate scanner returned 0 items. Retrying in 5m...")
+                                    await asyncio.sleep(300)
+                                    continue
+
+                                entered = await runner.screen_and_enter(candidates)
+                                if entered:
+                                    if runner.active_positions:
+                                        asyncio.create_task(runner.run_intraday_exit_loop())
+                                    last_run_date = today_str
+                                else:
+                                    logger.info("⏳ [Breakout Strategy] No VWAP pullback reclaim entry yet. Re-scanning in 5m...")
+                                    await asyncio.sleep(300)
+                            except Exception as breakout_error:
+                                logger.exception("Breakout cycle failed")
+                                await self.telegram.send_message(f"⚠️ [Breakout Strategy Error] {breakout_error}")
+                                last_run_date = today_str
+                            continue
+
+                market_open = now_ny.replace(hour=9, minute=30, second=0, microsecond=0)
+                market_close = now_ny.replace(hour=16, minute=0, second=0, microsecond=0)
+                if (
+                    strategy_mode in ("rotation", "leverage")
+                    and is_trading
+                    and market_open <= now_ny < market_close
+                    and (self._last_loss_check_at is None
+                         or now_ny - self._last_loss_check_at >= timedelta(seconds=60))
+                ):
+                    self._last_loss_check_at = now_ny
+                    try:
+                        await enforce_rotation_loss_limit(
+                            self.toss, self.telegram, float(user_settings["max_daily_loss_pct"])
+                        )
+                    except Exception:
+                        logger.exception("Rotation daily loss check failed")
+
                 trigger_dt = (now_ny.replace(hour=9, minute=30, second=0, microsecond=0)
                               + timedelta(minutes=ENTRY_DELAY_AFTER_OPEN_MINUTES))
                 should_trigger = (
                     is_trading
+                    # breakout 모드가 아래의 구형 스윙 매수 경로로 넘어가지 않도록 한다.
+                    and strategy_mode != "breakout"
                     and now_ny >= trigger_dt
+                    # 재시작이 늦어져도 장 마감 무렵이나 장 외 시간에는 주문하지 않는다(토스 소수점 마감 15:00).
+                    and (strategy_mode not in ("rotation", "leverage") or now_ny.hour < 15)
                     and last_run_date != today_str
                 )
 
                 if should_trigger:
-                    user_settings = self.settings.load()
-                    strategy_mode = str(user_settings.get("strategy_mode") or os.getenv("STRATEGY_MODE", "rotation")).lower()
+                    if strategy_mode == "leverage":
+                        try:
+                            await run_leverage_daily_cycle(
+                                self.toss, self.telegram, settings_manager=self.settings
+                            )
+                        except Exception as leverage_error:
+                            logger.exception("Leverage cycle failed")
+                            await self.telegram.send_message(f"⚠️ [Leverage Strategy Error] {leverage_error}")
+                        last_run_date = today_str
+                        continue
                     if strategy_mode == "rotation":
                         try:
-                            await run_rotation_daily_cycle(self.toss, self.telegram)
+                            await run_rotation_daily_cycle(
+                                self.toss, self.telegram, settings_manager=self.settings
+                            )
                         except Exception as rotation_error:
                             logger.exception("Rotation cycle failed")
                             await self.telegram.send_message(f"⚠️ [Rotation Strategy Error] {rotation_error}")
                         last_run_date = today_str
-                        continue
-                    elif strategy_mode == "breakout":
-                        try:
-                            logger.info("🚀 [Breakout Strategy] Pre-market screening & autonomous execution triggered.")
-                            runner = self.breakout_runner
-                            candidates = await self.market.get_breakout_candidates_premarket() if hasattr(self.market, "get_breakout_candidates_premarket") else []
-                            if not candidates:
-                                logger.warning("⚠️ [Breakout Scanner] Candidate scanner returned 0 items (feed delayed). Retrying in 30s...")
-                                await asyncio.sleep(30)
-                                continue
-
-                            entered = await runner.screen_and_enter(candidates)
-                            if runner.active_positions:
-                                asyncio.create_task(runner.run_intraday_exit_loop())
-                            last_run_date = today_str
-                        except Exception as breakout_error:
-                            logger.exception("Breakout cycle failed")
-                            await self.telegram.send_message(f"⚠️ [Breakout Strategy Error] {breakout_error}")
-                            last_run_date = today_str
                         continue
                     # 주문 판단 전에 실계좌를 한 번 기준점으로 삼는다. 수동 매도 뒤에
                     # 오래된 로컬 기록 때문에 재매도를 시도하는 일을 막는다.
@@ -884,7 +955,9 @@ class DailyScheduler:
                     final_msg = f"🔥 [저회전 추세 자동매매] \n\n{stocks_msg}{streak_note}\n💡 최대 {MAX_HOLDING_TRADING_DAYS}거래일 보유하며 10초 주기로 익/손절을 감시합니다."
                     await self.telegram.send_message(final_msg)
 
-                if self.active_trades:
+                # 모의 모드에서 실계좌 기록은 감시하지 않는다(매도 시도와 기록 변경 방지).
+                dry_run = os.getenv("ROTATION_DRY_RUN", "1") != "0"
+                if self.active_trades and not (dry_run and isinstance(self.toss, TossInvestService)):
                     await self.monitor_active_trades()
 
                 await asyncio.sleep(10)

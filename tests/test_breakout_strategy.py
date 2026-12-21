@@ -37,6 +37,7 @@ class DummyTelegramService:
 
 @pytest.mark.asyncio
 async def test_snowball_runner_entry_and_trailing(monkeypatch, tmp_path):
+    monkeypatch.setenv("AI_MODE", "off")
     monkeypatch.setenv("ROTATION_DRY_RUN", "0")
     storage_file = str(tmp_path / "test_positions.json")
     broker = DummyBroker()
@@ -92,6 +93,7 @@ async def test_snowball_runner_entry_and_trailing(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_snowball_eod_market_close_exit(monkeypatch, tmp_path):
+    monkeypatch.setenv("AI_MODE", "off")
     import asyncio
     from datetime import datetime, date
     from zoneinfo import ZoneInfo
@@ -130,6 +132,7 @@ async def test_snowball_eod_market_close_exit(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_flush_stale_positions_before_new_screening(monkeypatch, tmp_path):
+    monkeypatch.setenv("AI_MODE", "off")
     from datetime import datetime
     from zoneinfo import ZoneInfo
     from breakout_strategy import ActivePosition
@@ -235,6 +238,68 @@ async def test_screening_history_recorded_when_ai_rejects_all(monkeypatch, tmp_p
         assert last_rec["entered_ticker"] is None
         assert last_rec["counts"]["ai_rejected_traps"] == 1
         assert last_rec["counts"]["ai_approved"] == 0
+
+
+def test_snowball_v3_filters():
+    from derived_formula import should_enter_breakout_trade, calculate_breakout_score
+
+    base = {
+        "ticker": "RLAY",
+        "is_snowball_v3": True,
+        "price": 12.5,
+        "dollar_volume": 15_000_000.0,
+        "change_pct": 8.5,
+        "is_vwap_reclaim": True,
+        "rvol_intraday": 3.2,
+        "fact_score": 0.8,
+        "is_toxic_material": 0.0,
+    }
+    assert should_enter_breakout_trade(base) is True
+    assert calculate_breakout_score(base) > 0
+
+    # Reject penny stock (< $2)
+    assert should_enter_breakout_trade({**base, "price": 1.5}) is False
+    # Reject low dollar volume (< $5M)
+    assert should_enter_breakout_trade({**base, "dollar_volume": 2_000_000.0}) is False
+    # Reject overextended (> +18%)
+    assert should_enter_breakout_trade({**base, "change_pct": 22.0}) is False
+    # Reject no VWAP reclaim
+    assert should_enter_breakout_trade({**base, "is_vwap_reclaim": False}) is False
+
+
+@pytest.mark.asyncio
+async def test_snowball_v3_ai_reranking(monkeypatch, tmp_path):
+    monkeypatch.setenv("ROTATION_DRY_RUN", "0")
+    storage_file = str(tmp_path / "test_rerank.json")
+    broker = DummyBroker()
+    broker.prices = {"LOWFACT": 10.0, "HIGHFACT": 10.0}
+    tg = DummyTelegramService()
+
+    class MockAI:
+        is_configured = True
+
+        async def deep_audit_candidate(self, ticker, feat):
+            if ticker == "LOWFACT":
+                return {"is_safe": True, "fact_score": 0.3, "summary": "weak"}
+            return {"is_safe": True, "fact_score": 0.95, "summary": "strong catalyst"}
+
+        async def generate_morning_briefing(self, top, runners):
+            return "brief"
+
+    runner = BreakoutStrategyRunner(broker, tg, ai_client=MockAI(), max_positions=1, storage_file=storage_file)
+    c1 = {
+        "ticker": "LOWFACT", "is_snowball_v3": True, "price": 10.0,
+        "dollar_volume": 10_000_000.0, "change_pct": 10.0, "is_vwap_reclaim": True,
+        "rvol_intraday": 3.0, "fact_score": 0.5, "is_toxic_material": 0.0,
+    }
+    c2 = {
+        "ticker": "HIGHFACT", "is_snowball_v3": True, "price": 10.0,
+        "dollar_volume": 10_000_000.0, "change_pct": 9.0, "is_vwap_reclaim": True,
+        "rvol_intraday": 3.0, "fact_score": 0.5, "is_toxic_material": 0.0,
+    }
+
+    entered = await runner.screen_and_enter([c1, c2])
+    assert entered == ["HIGHFACT"]
 
 
 @pytest.mark.asyncio

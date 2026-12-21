@@ -141,7 +141,7 @@ class TradeDatasetLogger:
                 status = "APPROVED_ENTERED"
             elif is_ai_approved:
                 status = "RUNNER_UP"
-            elif ai_audit and not ai_audit.get("is_safe", True):
+            elif ai_audit and not ai_audit.get("is_safe", True) and not ai_audit.get("audit_failed"):
                 status = "AI_REJECTED"
             elif prox_info["proximity_score"] >= 70.0:
                 status = "NEAR_MISS"

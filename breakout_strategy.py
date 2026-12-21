@@ -20,12 +20,14 @@ from zoneinfo import ZoneInfo
 from derived_formula import calculate_breakout_score, should_enter_breakout_trade
 from exit_manager import ExitManager
 from broker import MockBroker
+from risk_guard import DailyLossGuard
 from utils import atomic_write
 from trade_logger import trade_logger
 
 logger = logging.getLogger("StockReporter")
 NEW_YORK = ZoneInfo("America/New_York")
 POSITIONS_FILE = "breakout_positions.json"
+LOSS_STATE_FILENAME = "daily_loss_state.json"
 
 
 @dataclass
@@ -37,6 +39,16 @@ class ActivePosition:
     current_price: float = 0.0
     exit_manager: ExitManager = field(default_factory=ExitManager)
     status: str = "OPEN"
+    budget_usd: float = 0.0
+    account_reference_usd: float = 0.0
+
+    def pnl_usd(self, price: float) -> float:
+        # 예산 정보가 없는 이전 버전 포지션은 계좌 전액을 투입한 것으로 보수적으로 계산한다.
+        return (self.budget_usd or self.reference_usd) * (price / self.entry_price - 1.0)
+
+    @property
+    def reference_usd(self) -> float:
+        return self.account_reference_usd or 100.0
 
     def to_dict(self) -> Dict:
         return {
@@ -46,6 +58,8 @@ class ActivePosition:
             "current_price": self.current_price if self.current_price > 0 else self.entry_price,
             "entry_time": self.entry_time.isoformat(),
             "status": self.status,
+            "budget_usd": self.budget_usd,
+            "account_reference_usd": self.account_reference_usd,
             "stop_loss_pct": self.exit_manager.stop_loss_pct,
             "trailing_step_pct": self.exit_manager.trailing_step_pct,
         }
@@ -69,6 +83,8 @@ class ActivePosition:
             current_price=float(data.get("current_price", data.get("entry_price", 0.0))),
             exit_manager=mgr,
             status=data.get("status", "OPEN"),
+            budget_usd=float(data.get("budget_usd", 0.0)),
+            account_reference_usd=float(data.get("account_reference_usd", 0.0)),
         )
 
 
@@ -98,9 +114,31 @@ class BreakoutStrategyRunner:
         self.storage_file = storage_file
         self.active_positions: Dict[str, ActivePosition] = {}
         self._monitoring_active = False
+        self.loss_guard = DailyLossGuard(os.path.join(os.path.dirname(storage_file), LOSS_STATE_FILENAME))
+        self._notice_date = None
 
         # Load persisted positions on startup
         self._load_positions()
+
+    def _user_settings(self) -> Dict:
+        return self.settings.load() if self.settings else {}
+
+    def entry_block_reason(self) -> Optional[str]:
+        """신규 매수를 막아야 하는 사유. 매도(청산)에는 적용하지 않는다."""
+        settings = self._user_settings()
+        if settings.get("paused"):
+            return "paused"
+        today = datetime.now(NEW_YORK).date().isoformat()
+        if self.loss_guard.is_halted(today, float(settings.get("max_daily_loss_pct", 3.0))):
+            return "daily loss limit"
+        return None
+
+    def _record_realized(self, pos: ActivePosition, exit_price: float) -> None:
+        today = datetime.now(NEW_YORK).date().isoformat()
+        self.loss_guard.add_realized(today, pos.pnl_usd(exit_price), pos.reference_usd)
+        limit = float(self._user_settings().get("max_daily_loss_pct", 3.0))
+        if self.loss_guard.loss_pct(today) <= -limit:
+            self.loss_guard.halt(today)
 
     def _load_positions(self):
         if os.path.exists(self.storage_file):
@@ -154,6 +192,7 @@ class BreakoutStrategyRunner:
                 if sell_success:
                     del self.active_positions[ticker]
                     self._persist_positions()
+                    self._record_realized(pos, current_price)
                     trade_logger.record_trade_exit(
                         ticker=ticker,
                         entry_price=pos.entry_price,
@@ -183,7 +222,12 @@ class BreakoutStrategyRunner:
         # Pre-flight safeguard: Always flush any stale positions from previous days before screening or buying
         await self.flush_stale_positions()
 
-        user_settings = self.settings.load() if self.settings else {}
+        blocked = self.entry_block_reason()
+        if blocked:
+            logger.info(f"⏸ [Breakout Strategy] New entries blocked: {blocked}")
+            return []
+
+        user_settings = self._user_settings()
         ai_mode = str(user_settings.get("ai_mode") or os.getenv("AI_MODE", "deep")).lower()
 
         valid_candidates = []
@@ -210,6 +254,7 @@ class BreakoutStrategyRunner:
         logger.info(f"🧠 [Breakout Strategy] Active AI Intelligence Mode: [{ai_mode.upper()}] (Candidates: {len(valid_candidates)})")
 
         approved_candidates = []
+        audit_unavailable = False
         # Multi-Tier AI Intelligence Pipeline
         if ai_mode in ("standard", "deep") and self.ai and self.ai.is_configured:
             audit_limit = 5 if ai_mode == "deep" else 2
@@ -224,6 +269,8 @@ class BreakoutStrategyRunner:
 
                 if audit_res.get("is_safe", True):
                     logger.info(f"✅ [AI Audit Passed] {ticker} - Recommendation: APPROVED (Fact Score: {audit_res.get('fact_score', 0.5):.2f})")
+                    item["feat"]["fact_score"] = float(audit_res.get("fact_score", item["feat"].get("fact_score", 0.5)))
+                    item["score"] = calculate_breakout_score(item["feat"])
                     approved_candidates.append(item)
                 else:
                     flags = ", ".join(audit_res.get("risk_flags", [])) or "Dilution/Offering alert"
@@ -232,6 +279,7 @@ class BreakoutStrategyRunner:
             # If all audited candidates were rejected by AI, fallback or stop safely
             if not approved_candidates and valid_candidates:
                 logger.warning("⚠️ All top audited candidates flagged as toxic by AI. Capital strictly protected from traps.")
+            approved_candidates.sort(key=lambda x: x["score"], reverse=True)
         elif ai_mode == "lite" and self.ai and self.ai.is_configured:
             top_item = valid_candidates[0]
             audit_res = await self.ai.deep_audit_candidate(top_item["ticker"], top_item["feat"])
@@ -241,14 +289,33 @@ class BreakoutStrategyRunner:
                 approved_candidates.append(top_item)
             else:
                 logger.warning(f"🚨 [AI Lite REJECT] {top_item['ticker']} flagged unsafe. Skipping.")
-        else:
-            # AI Off or unconfigured -> Pure quantitative mathematical rankings
+        elif ai_mode == "off":
+            # Pure quantitative mathematical rankings
             approved_candidates = valid_candidates
+        else:
+            audit_unavailable = True
+            logger.warning(f"🚨 AI mode is [{ai_mode}] but the AI client is not configured. No entries.")
+
+        audits = [item["ai_audit"] for item in valid_candidates if item.get("ai_audit")]
+        if not approved_candidates and any(a.get("audit_failed") for a in audits):
+            audit_unavailable = True
 
         top_picks = approved_candidates[: self.max_positions]
+        if audit_unavailable:
+            # 스크리닝 완료로 기록하지 않아야 AI가 복구된 뒤 같은 날 다시 검사한다.
+            today = datetime.now(NEW_YORK).date().isoformat()
+            if self.telegram and self._notice_date != today:
+                self._notice_date = today
+                await self.telegram.send_message(
+                    "⚠️ [AI Audit Unavailable]\nAI risk check could not run, so no new position was opened."
+                )
+            return []
+
         if not approved_candidates:
             logger.info("ℹ️ [Breakout Strategy] 0 candidates approved for execution today. Recording screening audit to disk.")
-            if self.telegram:
+            today = datetime.now(NEW_YORK).date().isoformat()
+            if self.telegram and self._notice_date != today:
+                self._notice_date = today
                 rejected_names = [item["ticker"] for item in valid_candidates if item.get("ai_audit") and not item["ai_audit"].get("is_safe", True)]
                 rej_str = f" ({', '.join(rejected_names)})" if rejected_names else ""
                 try:
@@ -306,7 +373,10 @@ class BreakoutStrategyRunner:
                 logger.info(f"🧪 [DRY RUN] Simulated BUY executed: BUY {ticker} (${budget:.2f} @ ${current_price:.2f})")
                 buy_success = True
             else:
-                buy_success = await self.broker.buy_market_order(ticker, budget)
+                buy_success = False
+                # AI 검사에 시간이 걸리므로 주문 직전에 정지 여부를 다시 확인한다.
+                if not self.entry_block_reason():
+                    buy_success = await self.broker.buy_market_order(ticker, budget)
 
             if buy_success:
                 pos = ActivePosition(
@@ -314,6 +384,8 @@ class BreakoutStrategyRunner:
                     entry_price=current_price,
                     highest_price=current_price,
                     entry_time=datetime.now(NEW_YORK),
+                    budget_usd=budget,
+                    account_reference_usd=effective_balance,
                     exit_manager=ExitManager(
                         stop_loss_pct=self.stop_loss_pct,
                         trailing_step_pct=self.trailing_step_pct,
@@ -405,6 +477,15 @@ class BreakoutStrategyRunner:
                         ratio = 1.0
                         reason = "EOD_MARKET_CLOSE_EXIT (Pure Day-Trading Liquidation)"
 
+                    today = now_ny.date().isoformat()
+                    limit = float(self._user_settings().get("max_daily_loss_pct", 3.0))
+                    open_pnl = sum(
+                        p.pnl_usd(p.current_price) for p in self.active_positions.values() if p.current_price > 0
+                    )
+                    if self.loss_guard.loss_pct(today, open_pnl, pos.reference_usd) <= -limit:
+                        self.loss_guard.halt(today)
+                        action, ratio, reason = "SELL", 1.0, f"DAILY_LOSS_LIMIT (-{limit:.1f}%)"
+
                     if action == "SELL":
                         curr_ret = ((current_price - pos.entry_price) / pos.entry_price) * 100.0
                         logger.info(f"🚨 [Exit Triggered] {ticker} - Reason: {reason} | Return: {curr_ret:.2f}%")
@@ -418,6 +499,7 @@ class BreakoutStrategyRunner:
                         if sell_success:
                             del self.active_positions[ticker]
                             self._persist_positions()
+                            self._record_realized(pos, current_price)
                             trade_logger.record_trade_exit(
                                 ticker=ticker,
                                 entry_price=pos.entry_price,

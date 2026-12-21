@@ -141,7 +141,85 @@ def select_top_leader(
     return None, -999.0
 
 
-async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE) -> None:
+def _previous_close(ticker: str, today: str) -> Optional[float]:
+    hist = yf.Ticker(ticker).history(period="10d", auto_adjust=False)
+    closes = hist["Close"][[d.date().isoformat() < today for d in hist.index]].dropna()
+    return float(closes.iloc[-1]) if len(closes) else None
+
+
+async def enforce_daily_loss_limit(
+    toss, telegram, limit_pct: float, state_file: str = STATE_FILE, previous_close=_previous_close
+) -> None:
+    """
+    장중 감시: 보유 종목의 당일 손실(전일 종가 대비, 오늘 매수분은 매수가 대비)이
+    계좌의 limit_pct% 이상이면 청산하고 당일 재매수를 막는다.
+    """
+    st = _load_state(state_file)
+    ticker = st.get("active_ticker")
+    if not ticker:
+        return
+    today = datetime.now(NY).date().isoformat()
+
+    if st.get("entry_date") == today:
+        ref = float(st.get("entry_price") or 0.0)
+    elif st.get("day_ref", {}).get("date") == today and st["day_ref"].get("ticker") == ticker:
+        ref = float(st["day_ref"]["price"])
+    else:
+        ref = await asyncio.to_thread(previous_close, ticker, today)
+        if ref:
+            st["day_ref"] = {"date": today, "ticker": ticker, "price": ref}
+            _save_state(st, state_file)
+    live = await toss.get_realtime_price(ticker)
+    if not ref or not live:
+        logger.warning(f"⚠️ [Momentum Rotation] No price for {ticker}; daily loss limit not checked.")
+        return
+
+    dry_run = os.getenv("ROTATION_DRY_RUN", "1") != "0"
+    if dry_run:
+        loss_pct = (live / ref - 1.0) * 100.0
+    else:
+        qty = await toss.get_sellable_quantity(ticker)
+        if not qty or qty <= 0:
+            return
+        held = qty * live
+        account = await toss.get_balance() + held
+        cap = float(os.getenv("ROTATION_CAPITAL_CAP_USD", "0") or 0)
+        if cap > 0:
+            account = max(min(account, cap), held)
+        loss_pct = qty * (live - ref) / account * 100.0
+
+    if loss_pct > -limit_pct:
+        return
+
+    # 매도가 실패해도 당일 신규 매수는 막고, 다음 감시 주기에 매도를 다시 시도한다.
+    first_trigger = st.get("halted_date") != today
+    st["halted_date"] = today
+    sold = True if dry_run else await toss.sell_market_order(ticker)
+    if sold:
+        entry_price = float(st.get("entry_price") or 0.0)
+        if not dry_run and entry_price > 0:
+            trade_logger.record_trade_exit(
+                ticker=ticker,
+                entry_price=entry_price,
+                exit_price=live,
+                highest_price=max(entry_price, live),
+                exit_reason="Daily Loss Limit",
+                entry_time=st.get("entry_date") or today,
+                exit_time=today,
+            )
+        st["active_ticker"] = None
+        st["trading_days_held"] = 0
+    _save_state(st, state_file)
+
+    if telegram and (sold or first_trigger):
+        result = "SOLD" if sold else "SELL FAILED, will retry"
+        prefix = "[DRY_RUN] " if dry_run else ""
+        await telegram.send_message(
+            f"🛑 {prefix}[Daily Loss Limit] {ticker} {loss_pct:+.2f}% (limit -{limit_pct:.1f}%): {result}"
+        )
+
+
+async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE, settings_manager=None) -> None:
     """
     Daily Momentum Leader Rotation Cycle (runs at 10:00 EST on US trading days):
     1. Fetch completed daily bars (excludes today's incomplete intraday bar).
@@ -254,7 +332,16 @@ async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE) -> None:
             actions.append(f"HOLD {active_ticker} (Retained #1 Leader, 0% turnover)")
 
     # 2. If in Cash (no active position), buy #1 eligible leader
-    if active_ticker is None and top_leader is not None:
+    settings = settings_manager.load() if settings_manager else {}
+    blocked = None
+    if settings.get("paused"):
+        blocked = "paused"
+    elif st.get("halted_date") == today:
+        blocked = "daily loss limit"
+
+    if active_ticker is None and top_leader is not None and blocked:
+        actions.append(f"SKIP BUY {top_leader} ({blocked})")
+    elif active_ticker is None and top_leader is not None:
         buy_budget = min(cash, cap_env) * CAPITAL_USAGE_RATIO if cap_env > 0 else cash * CAPITAL_USAGE_RATIO
         if buy_budget >= MIN_ORDER_USD:
             if dry_run:

@@ -22,7 +22,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 }
 
 VALID_RISK_MODES = {"conservative", "balanced", "aggressive"}
-VALID_STRATEGY_MODES = {"rotation", "breakout"}
+VALID_STRATEGY_MODES = {"rotation", "breakout", "leverage"}
 VALID_AI_MODES = {"off", "lite", "standard", "deep"}
 
 
