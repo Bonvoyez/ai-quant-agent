@@ -181,3 +181,41 @@ async def test_dashboard_summary_api(monkeypatch):
     assert "verdict" in p_data
 
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_save_keeps_unsent_settings_and_positions(tmp_path, monkeypatch):
+    import dashboard_server
+    from aiohttp.test_utils import TestClient, TestServer
+    from settings_manager import SettingsManager
+    from types import SimpleNamespace
+
+    manager = SettingsManager(str(tmp_path / "settings.json"))
+    await manager.save({"strategy_mode": "leverage", "risk_mode": "aggressive", "max_daily_loss_pct": 10})
+    state = tmp_path / "rotation_state.json"
+    state.write_text('{"active_ticker": "TQQQ", "entry_price": 50.0}')
+    monkeypatch.setattr(dashboard_server, "DASHBOARD_TOKEN", "test_token")
+    monkeypatch.setattr(dashboard_server, "settings_manager", manager)
+    monkeypatch.setattr(dashboard_server, "ROTATION_STATE_FILE", str(state))
+    monkeypatch.setattr(dashboard_server, "POSITIONS_FILE", str(tmp_path / "none.json"))
+
+    class Broker:
+        async def get_balance(self):
+            return 300.0
+
+        async def get_realtime_price(self, ticker):
+            return 55.0
+
+    runner = SimpleNamespace(active_positions={})
+    client = TestClient(TestServer(dashboard_server.create_dashboard_app(
+        SimpleNamespace(broker=Broker(), breakout_runner=runner))))
+    await client.start_server()
+
+    saved = await (await client.post("/api/settings?token=test_token", json={"paused": True})).json()
+    assert (saved["strategy_mode"], saved["risk_mode"], saved["max_daily_loss_pct"]) == ("leverage", "aggressive", 10)
+
+    data = await (await client.get("/api/summary?token=test_token")).json()
+    position = data["account"]["active_positions"][0]
+    assert (position["ticker"], position["strategy"], position["stop_loss_price"]) == ("TQQQ", "trend", None)
+    assert runner.active_positions == {}
+    await client.close()

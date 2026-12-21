@@ -151,15 +151,15 @@ class AnalyticsManager:
         if not filtered:
             return []
 
-        cum_ret = 0.0
+        cum_mult = 1.0
         for t in filtered:
             date_str = (t.get("exit_time") or t.get("entry_time") or "")[:10]
             ret = float(t.get("return_pct", 0.0))
-            cum_ret += ret
+            cum_mult *= 1.0 + ret / 100.0
 
             points.append({
                 "date": date_str,
-                "return_pct": round(cum_ret, 2),
+                "return_pct": round((cum_mult - 1.0) * 100.0, 2),
                 "ticker": t.get("ticker", ""),
                 "label": f"{t.get('ticker', '')} ({ret:+.1f}%)",
             })
@@ -212,18 +212,21 @@ class AnalyticsManager:
                 entry_p = float(p_dict.get("entry_price", 0.0))
                 current_p = float(p_dict.get("current_price", entry_p))
                 high_p = float(p_dict.get("highest_price", max(entry_p, current_p)))
+                # 추세 전략 보유분에는 종목별 손절·트레일링이 없다.
+                is_trend = p_dict.get("strategy") == "trend"
                 stop_pct = float(p_dict.get("stop_loss_pct", -3.0))
                 trail_pct = float(p_dict.get("trailing_step_pct", 2.0))
                 activation_gain = 10.0  # Trailing stop only activates once price surges >= +10.0%
 
                 current_ret = ((current_p - entry_p) / entry_p) * 100.0 if entry_p > 0 else 0.0
                 peak_ret = ((high_p - entry_p) / entry_p) * 100.0 if entry_p > 0 else 0.0
-                is_trailing_active = peak_ret >= activation_gain
+                is_trailing_active = not is_trend and peak_ret >= activation_gain
                 trail_price = round(high_p * (1.0 - trail_pct / 100.0), 3) if is_trailing_active else None
 
-                stop_price = round(entry_p * (1.0 + stop_pct / 100.0), 3)
+                stop_price = None if is_trend else round(entry_p * (1.0 + stop_pct / 100.0), 3)
                 pos_list.append({
                     "ticker": ticker,
+                    "strategy": "trend" if is_trend else "breakout",
                     "entry_price": entry_p,
                     "current_price": current_p,
                     "current_return_pct": round(current_ret, 2),

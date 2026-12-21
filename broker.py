@@ -62,11 +62,8 @@ class MockBroker(BaseBroker):
             return self.manual_mock_prices[ticker]
         # Fetch fresh live market price
         try:
-            import yfinance as yf
-            import asyncio
-            ticker_obj = await asyncio.to_thread(yf.Ticker, ticker)
-            fast_info = await asyncio.to_thread(lambda: getattr(ticker_obj, "fast_info", {}))
-            price = fast_info.get("last_price") or fast_info.get("previous_close")
+            from market_data import MarketDataCollector
+            price = await MarketDataCollector.get_realtime_price(ticker)
             if price and price > 0:
                 self.price_cache[ticker] = float(price)
                 return float(price)

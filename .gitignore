@@ -23,6 +23,9 @@ env/
 active_trades.json
 breakout_positions.json
 breakout_trade_history.json
+daily_loss_state.json
+rotation_state.json
+trend_paper_state.json
 history.json
 history_lessons.json
 paper_history.json

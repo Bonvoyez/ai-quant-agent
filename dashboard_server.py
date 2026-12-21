@@ -7,6 +7,8 @@ from pathlib import Path
 from aiohttp import web
 from settings_manager import SettingsManager
 from analytics_manager import analytics_manager
+from toss_service import TossInvestService
+from trend_paper import summary as paper_summary
 
 logger = logging.getLogger("StockReporter")
 
@@ -16,6 +18,8 @@ BACKTEST_HTML_PATH = Path(__file__).parent / "visualize_backtest.html"
 HISTORY_FILE = "history.json"
 ACTIVE_TRADES_FILE = "active_trades.json"
 POSITIONS_FILE = "breakout_positions.json"
+ROTATION_STATE_FILE = "rotation_state.json"
+TREND_PAPER_FILE = "trend_paper_state.json"
 
 settings_manager = SettingsManager()
 
@@ -42,6 +46,23 @@ def _read_json_file(path: str):
     except Exception as e:
         logger.error(f"❌ Failed to read dashboard storage file ({path}): {e}")
         return []
+
+
+def _strategy_status(mode: str, rot_state: dict) -> dict:
+    paper_text = None
+    paper = _read_json_file(TREND_PAPER_FILE)
+    if paper:
+        try:
+            paper_text = paper_summary(paper)
+        except Exception as e:
+            logger.error(f"Failed to summarize trend paper state: {e}")
+    return {
+        "mode": mode,
+        "ai_mode": settings_manager.load()["ai_mode"],
+        "holding": rot_state.get("active_ticker"),
+        "last_run_date": rot_state.get("last_run_date"),
+        "trend_paper": paper_text,
+    }
 
 
 async def handle_history(request: web.Request) -> web.Response:
@@ -73,7 +94,9 @@ async def handle_post_settings(request: web.Request) -> web.Response:
         body = await request.json()
     except Exception:
         return web.json_response({"error": "invalid json body"}, status=400)
-    saved = await settings_manager.save(body)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "invalid json body"}, status=400)
+    saved = await settings_manager.save({**settings_manager.load(), **body})
     return web.json_response(saved)
 
 
@@ -87,29 +110,40 @@ async def handle_summary(request: web.Request) -> web.Response:
     
     balance_usd = 0.0
     active_positions = {}
-    
-    if scheduler:
+    broker = getattr(scheduler, "broker", None)
+
+    if broker:
         try:
-            if hasattr(scheduler, "broker") and scheduler.broker:
-                balance_usd = await scheduler.broker.get_balance()
+            balance_usd = await broker.get_balance()
         except Exception as e:
             logger.debug(f"Could not fetch live broker balance for dashboard: {e}")
-            
-        if hasattr(scheduler, "breakout_runner") and scheduler.breakout_runner:
-            active_positions = scheduler.breakout_runner.active_positions
-            
+
+    # 전략이 쓰는 포지션 객체는 건드리지 않고 복사본(dict)만 만든다.
+    runner = getattr(scheduler, "breakout_runner", None)
+    if runner:
+        active_positions = {t: p.to_dict() for t, p in runner.active_positions.items()}
     if not active_positions:
         pos_data = _read_json_file(POSITIONS_FILE)
         if isinstance(pos_data, list):
-            for item in pos_data:
-                t = item.get("ticker")
-                if t:
-                    active_positions[t] = dict(item)
+            active_positions = {item["ticker"]: dict(item) for item in pos_data if item.get("ticker")}
+
+    mode = settings_manager.load()["strategy_mode"]
+    rot_state = _read_json_file(ROTATION_STATE_FILE) or {}
+    held = rot_state.get("active_ticker")
+    if held and held not in active_positions:
+        entry_p = float(rot_state.get("entry_price") or 0.0)
+        active_positions[held] = {
+            "ticker": held,
+            "entry_price": entry_p,
+            "highest_price": entry_p,
+            "current_price": entry_p,
+            "entry_time": rot_state.get("entry_date", ""),
+            "strategy": "trend",
+        }
 
     # Fetch live current prices for active positions
-    broker = getattr(scheduler, "broker", None)
     if active_positions:
-        for ticker, pos in list(active_positions.items()):
+        for ticker, pos in active_positions.items():
             try:
                 curr_p = None
                 if broker:
@@ -118,10 +152,7 @@ async def handle_summary(request: web.Request) -> web.Response:
                     from market_data import MarketDataCollector
                     curr_p = await MarketDataCollector.get_realtime_price(ticker)
                 if curr_p and curr_p > 0:
-                    if isinstance(pos, dict):
-                        pos["current_price"] = curr_p
-                    else:
-                        setattr(pos, "current_price", curr_p)
+                    pos["current_price"] = curr_p
             except Exception as pe:
                 logger.debug(f"Failed to fetch live price for {ticker}: {pe}")
 
@@ -130,6 +161,8 @@ async def handle_summary(request: web.Request) -> web.Response:
         active_positions=active_positions,
         selected_timeframe=timeframe,
     )
+    summary["strategy"] = _strategy_status(mode, rot_state)
+    summary["account"]["broker"] = "Toss OpenAPI" if isinstance(broker, TossInvestService) else "Virtual (Mock)"
     return web.json_response(summary)
 
 

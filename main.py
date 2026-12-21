@@ -73,7 +73,8 @@ async def main() -> None:
         scheduler.ai.configure(LLM_BASE_URL, LLM_API_KEY, LLM_MODEL)
 
         dashboard_app = create_dashboard_app(scheduler=scheduler)
-        runner = web.AppRunner(dashboard_app)
+        # 접속 로그에는 URL의 대시보드 토큰이 그대로 남으므로 끈다.
+        runner = web.AppRunner(dashboard_app, access_log=None)
         await runner.setup()
         dashboard_port = int(os.getenv("DASHBOARD_PORT", "8899"))
         dashboard_host = os.getenv("DASHBOARD_HOST", "127.0.0.1")

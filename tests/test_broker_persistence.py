@@ -5,7 +5,8 @@ from breakout_strategy import BreakoutStrategyRunner, ActivePosition
 
 
 @pytest.mark.asyncio
-async def test_mock_broker_paper_trading(tmp_path):
+async def test_mock_broker_paper_trading(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_MODE", "off")
     storage_file = str(tmp_path / "test_positions.json")
     broker = MockBroker(initial_cash_usd=500.0)
     broker.set_mock_price("UPXI", 5.0)

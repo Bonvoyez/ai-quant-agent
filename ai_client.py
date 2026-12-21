@@ -109,10 +109,11 @@ class AIClient:
         """
         if not self.is_configured:
             return {
-                "is_safe": True,
-                "recommendation": "APPROVED",
-                "fact_score": 0.5,
-                "summary": "AI unconfigured. Proceeding on mathematical score alone.",
+                "is_safe": False,
+                "audit_failed": True,
+                "recommendation": "REJECTED",
+                "fact_score": 0.0,
+                "summary": "AI unconfigured. Audit not performed.",
                 "risk_flags": [],
             }
 
@@ -163,7 +164,7 @@ Return ONLY this JSON structure:
         try:
             raw = await self.fetch_raw_analysis(system_instruction, user_prompt)
             data = self.parse_json_response(raw)
-            rec = str(data.get("recommendation", "APPROVED")).upper()
+            rec = str(data["recommendation"]).upper()
             dilution = str(data.get("dilution_risk", "LOW")).upper()
             # Mark unsafe ONLY if explicitly REJECTED or active HIGH dilution trap
             is_safe = (rec == "APPROVED") and (dilution != "HIGH")
@@ -177,11 +178,12 @@ Return ONLY this JSON structure:
             self._audit_cache[cache_key] = audit_result
             return audit_result
         except Exception as e:
-            logger.warning(f"Deep audit failed for {ticker}: {e}. Falling back to neutral.")
+            logger.warning(f"Deep audit failed for {ticker}: {e}. Blocking entry.")
             return {
-                "is_safe": True,
-                "recommendation": "APPROVED",
-                "fact_score": 0.5,
+                "is_safe": False,
+                "audit_failed": True,
+                "recommendation": "REJECTED",
+                "fact_score": 0.0,
                 "summary": f"Audit skipped due to transient error: {e}",
                 "risk_flags": [],
             }

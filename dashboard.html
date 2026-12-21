@@ -137,7 +137,7 @@
       </div>
     </div>
     <div class="controls">
-      <a href="/backtest" target="_blank" class="btn" style="text-decoration:none;display:inline-flex;align-items:center;color:var(--accent);">📊 BACKTEST VISUALIZER</a>
+      <a href="/backtest" target="_blank" class="btn" style="text-decoration:none;display:inline-flex;align-items:center;color:var(--accent);">⚠️ BACKTEST (UNVERIFIED)</a>
       <button class="btn" id="refreshBtn">↻ REFRESH</button>
     </div>
   </div>
@@ -159,7 +159,7 @@
           </div>
           <div style="text-align:right;">
             <div class="kpi-label">Broker Interface</div>
-            <div class="mono" style="font-size:11px;color:var(--pos);" id="accConnectStatus">Toss OpenAPI Connected</div>
+            <div class="mono" style="font-size:11px;color:var(--pos);" id="accConnectStatus">—</div>
             <div class="mono" style="font-size:10px;color:var(--muted-dim);margin-top:2px;">Currency: USD Native</div>
           </div>
         </div>
@@ -173,10 +173,17 @@
       </div>
       <div class="panel-body" id="activePositionBox">
         <div style="padding:14px 0;text-align:center;color:var(--muted);font-size:12px;">
-          No active positions. Standing by for Top 1 breakout signal (-3.0% Stop / -2.0% Trailing Exit ready).
+          No active positions.
         </div>
       </div>
     </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">🧭 Strategy Status</span>
+    </div>
+    <div class="panel-body mono" style="font-size:12px;line-height:1.8;" id="strategyStatus">—</div>
   </div>
 
   <!-- Control Panel -->
@@ -199,6 +206,7 @@
           <select id="setStrategyMode" class="search" style="width:145px;font-weight:600;color:var(--accent);">
             <option value="breakout" selected>🚀 Breakout Sniper</option>
             <option value="rotation">ETF Rotation</option>
+            <option value="leverage">Leverage Trend (TQQQ)</option>
           </select>
         </div>
         <div>
@@ -280,7 +288,7 @@
         </div>
         <div style="display:flex;justify-content:space-between;padding:10px 12px;background:var(--panel-alt);border-radius:4px;margin-bottom:8px;" class="mono">
           <span style="color:var(--muted);">Intelligence Pipeline</span>
-          <span style="font-weight:600;color:var(--pos);">👑 Deep Pro (Active)</span>
+          <span style="font-weight:600;color:var(--pos);" id="aiModeText">—</span>
         </div>
         <div style="display:flex;justify-content:space-between;padding:10px 12px;background:var(--panel-alt);border-radius:4px;" class="mono">
           <span style="color:var(--muted);">Toxic Traps Deflected</span>
@@ -345,8 +353,8 @@
     const now = new Date();
     const nyTimeStr = now.toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const kstTimeStr = now.toLocaleTimeString("en-US", { timeZone: "Asia/Seoul", hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    document.getElementById("pulseNyTime").textContent = `NY: ${nyTimeStr} EST`;
-    document.getElementById("pulseKstTime").textContent = `KST: ${kstTimeStr} KST`;
+    document.getElementById("pulseNyTime").textContent = `NY: ${nyTimeStr}`;
+    document.getElementById("pulseKstTime").textContent = `KST: ${kstTimeStr}`;
   }
 
   // Ticks every 1,000 milliseconds
@@ -436,11 +444,24 @@
       modeBadge.className = "badge badge-win";
     }
 
+    document.getElementById("accConnectStatus").textContent = acc.broker || "—";
     const posBox = document.getElementById("activePositionBox");
     const watchStatus = document.getElementById("posWatchStatus");
 
-    if (acc.has_active_position && acc.active_positions.length > 0) {
-      const p = acc.active_positions[0];
+    const trend = (acc.active_positions || []).find(x => x.strategy === "trend");
+    const breakout = (acc.active_positions || []).find(x => x.strategy !== "trend");
+    if (trend && !breakout) {
+      watchStatus.textContent = `Holding: ${trend.ticker}`;
+      watchStatus.style.color = C.pos;
+      const ret = trend.entry_price > 0 ? (trend.current_return_pct || 0) : null;
+      posBox.innerHTML = `
+        <div class="mono" style="padding:8px 0;font-size:12px;line-height:1.8;">
+          <div style="font-size:18px;font-weight:700;">${escapeHtml(trend.ticker)}</div>
+          Entry $${trend.entry_price.toFixed(2)} · Now $${trend.current_price.toFixed(2)} (${fmtPct(ret)})<br>
+          <span style="color:var(--muted);">No per-ticker stop. Exits on signal change or the daily loss cut.</span>
+        </div>`;
+    } else if (breakout) {
+      const p = breakout;
       watchStatus.textContent = `Monitoring: ${p.ticker}`;
       watchStatus.style.color = C.pos;
 
@@ -472,7 +493,7 @@
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:11px;margin-top:8px;">
             <div style="background:var(--neg-dim);border:1px solid var(--neg);padding:8px 10px;border-radius:4px;">
-              <div style="color:var(--muted);font-size:9px;">Hard Stop-Loss (-3.0%)</div>
+              <div style="color:var(--muted);font-size:9px;">Hard Stop-Loss (${p.stop_loss_pct.toFixed(1)}%)</div>
               <div style="color:var(--neg);font-weight:700;font-size:13px;margin-top:2px;">$${p.stop_loss_price.toFixed(2)}</div>
             </div>
             ${p.is_trailing_active ? `
@@ -494,10 +515,24 @@
       watchStatus.style.color = C.muted;
       posBox.innerHTML = `
         <div style="padding:14px 0;text-align:center;color:var(--muted);font-size:12px;">
-          No active positions. (Standing by for Top 1 breakout signal)
+          No active positions.
         </div>
       `;
     }
+  }
+
+  function updateStrategyStatus(st) {
+    if (!st) return;
+    const names = { breakout: "Breakout Sniper", rotation: "ETF Rotation", leverage: "Leverage Trend (TQQQ)" };
+    const lines = [`Mode: ${names[st.mode] || st.mode}`];
+    if (st.mode !== "breakout") {
+      lines.push(`Holding: ${st.holding || "CASH"} · Last run: ${st.last_run_date || "not yet"}`);
+    }
+    lines.push(`Trend basket (paper): ${st.trend_paper || "no record yet"}`);
+    document.getElementById("strategyStatus").innerHTML = lines.map(escapeHtml).join("<br>");
+    const aiNames = { off: "Off", lite: "Lite", standard: "Standard", deep: "Deep Pro" };
+    document.getElementById("aiModeText").textContent =
+      st.mode === "breakout" ? (aiNames[st.ai_mode] || st.ai_mode) : "Not used by this strategy";
   }
 
   function updateScreeningAndNearMisses(screening) {
@@ -562,7 +597,7 @@
 
     const wrEl = document.getElementById("kpiWinRate");
     wrEl.textContent = cnt > 0 ? `${(stats.win_rate_pct || 0).toFixed(1)}%` : "—";
-    wrEl.className = "kpi-value " + (cnt > 0 && stats.win_rate_pct >= 50 ? "pos" : "neg");
+    wrEl.className = "kpi-value " + (cnt === 0 ? "" : stats.win_rate_pct >= 50 ? "pos" : "neg");
     document.getElementById("kpiWinSub").textContent = cnt > 0 ? `Avg Win: +${(stats.avg_win_pct || 0).toFixed(1)}%` : "No Closed Trades";
 
     const retEl = document.getElementById("kpiReturn");
@@ -589,6 +624,7 @@
 
       updateMarketPulse(data.market);
       updateAccountBox(data.account);
+      updateStrategyStatus(data.strategy);
       updateScreeningAndNearMisses(data.screening);
       updateTimeframeKPIs(data.stats);
       renderCleanLineChart(data.equity_curve, "cleanLineChartContainer");

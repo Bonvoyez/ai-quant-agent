@@ -94,7 +94,7 @@ NANOCAP_CORE_UNIVERSE = [
     "KOSS", "UPXI", "NEGG", "QBTS", "RGTI", "RCAT", "BBAI", "SOUN", "CGEN", "ROOT",
     "CIFR", "WOLF", "WKHS", "SPCE", "CAR", "AEHR", "ALT", "BYND", "INDI", "KROS",
     "CLOV", "MARA", "RIOT", "HUT", "CAN", "BTBT", "WULF", "IREN", "APLD", "CORZ",
-    "CLSK", "ANY", "BTCS", "EBON", "HIVE", "ASTS", "RKLB", "LUNR", "MNTS", "RDW",
+    "CLSK", "BTCS", "EBON", "HIVE", "ASTS", "RKLB", "LUNR", "MNTS", "RDW",
     "BKSY", "PL", "SPIR", "XPEV", "NIO", "LI", "BLBD", "GP", "SNDL", "TLRY",
     "CGC", "CRON", "ACB", "OGI", "VFF", "MAPS", "GRWG", "AMC", "GME", "CLNE",
     "OPEN", "CVNA", "UPST", "AFRM", "HOOD", "COIN", "SOFI", "MQ", "DAVE", "BMBL",
@@ -106,7 +106,7 @@ NANOCAP_CORE_UNIVERSE = [
     "MVST", "CHPT", "EVGO", "BLNK", "BE", "PLUG", "FCEL", "BLDP", "HYSR", "AMTX",
     "GPRE", "GEVO", "TAL", "EDU", "GOTU", "YQ", "DAO", "COE", "LX", "FINV",
     "XYF", "JFU", "TIGR", "FUTU", "LU", "NOAH", "MEGL", "HKD", "TOP", "HUDI",
-    "AMTD", "JZ", "GDC", "LICN", "WIMI", "PETZ", "ZJYL", "MLGO", "LPA", "MNDR", "SMFL", "SXTC", "EJH",
+    "AMTD", "JZ", "GDC", "LICN", "WIMI", "PETZ", "ZJYL", "MLGO", "LPA", "MNDR", "SXTC", "EJH",
 ]
 # Remove duplicates while preserving order
 NANOCAP_CORE_UNIVERSE = list(dict.fromkeys(NANOCAP_CORE_UNIVERSE))
@@ -480,14 +480,140 @@ class MarketDataCollector:
     @classmethod
     async def get_breakout_candidates_premarket(cls, universe: List[str] = None) -> List[Dict[str, Any]]:
         """
-        Pre-market & Open Breakout Feature Extractor:
-        Extracts real-time Gap, RVOL, ATR, and Bollinger Width across the 160-ticker nanocap runner universe.
-        Uses high-throughput batch downloading for sub-3-second scanning of all 160 momentum tickers.
+        Snowball v3 Real-Time Dynamic Screener + 5m VWAP Pullback Reclaim Extractor:
+        - When universe is None: dynamically scans yf.screen (day_gainers, small_cap_gainers, most_actives)
+          for live +4% ~ +18% runners ($2+, $5M+ dollar volume) and computes 5m VWAP & pullback reclaim.
+        - Falls back to NANOCAP_CORE_UNIVERSE batch scan if yf.screen fails or universe is explicitly provided.
         """
-        if universe is None:
-            universe = list(NANOCAP_CORE_UNIVERSE)
-
         loop = asyncio.get_running_loop()
+
+        def _fetch_dynamic_snowball_v3() -> List[Dict[str, Any]]:
+            quotes_by_symbol: Dict[str, Dict[str, Any]] = {}
+            for query_name in ("day_gainers", "small_cap_gainers", "most_actives"):
+                try:
+                    res = yf.screen(query_name, count=25)
+                    for q in res.get("quotes", []) if isinstance(res, dict) else []:
+                        sym = q.get("symbol")
+                        if sym and sym not in quotes_by_symbol:
+                            quotes_by_symbol[sym] = q
+                except Exception as e:
+                    logger.debug(f"[Dynamic Screener] yf.screen({query_name}) failed: {e}")
+
+            if not quotes_by_symbol:
+                return []
+
+            filtered: List[Dict[str, Any]] = []
+            for sym, q in quotes_by_symbol.items():
+                try:
+                    price = float(q.get("regularMarketPrice") or 0.0)
+                    change_pct = float(q.get("regularMarketChangePercent") or 0.0)
+                    vol = float(q.get("regularMarketVolume") or 0.0)
+                    dollar_volume = price * vol
+                    if price < 2.0 or dollar_volume < 5_000_000:
+                        continue
+                    if change_pct < 4.0 or change_pct > 18.0:
+                        continue
+                    avg_vol = float(q.get("averageDailyVolume3Month") or q.get("averageDailyVolume10Day") or 0.0)
+                    rvol_intraday = (vol / avg_vol) if avg_vol > 0 else 1.0
+                    filtered.append({
+                        "ticker": sym,
+                        "price": price,
+                        "change_pct": change_pct,
+                        "dollar_volume": dollar_volume,
+                        "rvol_intraday": rvol_intraday,
+                    })
+                except Exception:
+                    continue
+
+            if not filtered:
+                return []
+
+            filtered.sort(key=lambda x: x["change_pct"] * min(x["rvol_intraday"], 15.0), reverse=True)
+            top_items = filtered[:20]
+            top_tickers = [x["ticker"] for x in top_items]
+
+            try:
+                df_5m = yf.download(
+                    top_tickers,
+                    period="1d",
+                    interval="5m",
+                    group_by="ticker",
+                    threads=True,
+                    progress=False,
+                    auto_adjust=False,
+                )
+            except Exception as e:
+                logger.debug(f"[Dynamic Screener] 5m download failed: {e}")
+                return []
+
+            if df_5m is None or df_5m.empty:
+                return []
+
+            is_multi = isinstance(df_5m.columns, pd.MultiIndex)
+            today_ny = datetime.now(NEW_YORK).date()
+            candidates: List[Dict[str, Any]] = []
+
+            for item in top_items:
+                ticker = item["ticker"]
+                try:
+                    if is_multi:
+                        if ticker not in df_5m.columns.levels[0]:
+                            continue
+                        bars = df_5m[ticker].dropna(how="all").copy()
+                    else:
+                        bars = df_5m.dropna(how="all").copy()
+
+                    if bars.empty:
+                        continue
+                    if bars.index.tz is None:
+                        bars.index = bars.index.tz_localize("UTC").tz_convert(NEW_YORK)
+                    else:
+                        bars.index = bars.index.tz_convert(NEW_YORK)
+
+                    bars = bars[bars.index.date == today_ny]
+                    bars = bars[(bars.index.hour > 9) | ((bars.index.hour == 9) & (bars.index.minute >= 30))]
+                    if len(bars) < 3:
+                        continue
+
+                    tp = (bars["High"] + bars["Low"] + bars["Close"]) / 3.0
+                    cum_vol = bars["Volume"].cumsum()
+                    if float(cum_vol.iloc[-1]) <= 0:
+                        continue
+                    vwap = float((tp * bars["Volume"]).cumsum().iloc[-1] / cum_vol.iloc[-1])
+
+                    last_close = float(bars["Close"].iloc[-1])
+                    prev_high = float(bars["High"].iloc[-2])
+                    is_vwap_reclaim = (last_close > vwap) and (last_close > prev_high)
+
+                    candidates.append({
+                        "ticker": ticker,
+                        "is_snowball_v3": True,
+                        "price": last_close,
+                        "current_price": last_close,
+                        "open_price": float(bars["Open"].iloc[0]),
+                        "change_pct": item["change_pct"],
+                        "gap_open_pct": item["change_pct"],
+                        "rvol_prev": item["rvol_intraday"],
+                        "rvol_intraday": item["rvol_intraday"],
+                        "dollar_volume": item["dollar_volume"],
+                        "vwap": vwap,
+                        "is_vwap_reclaim": is_vwap_reclaim,
+                        "atr_pct": max(item["change_pct"], 7.0),
+                        "bb_width": 30.0,
+                        "fact_score": 0.50,
+                        "is_toxic_material": 0.0,
+                    })
+                except Exception as e:
+                    logger.debug(f"[Dynamic Screener] 5m parse error for {ticker}: {e}")
+                    continue
+
+            return candidates
+
+        if universe is None:
+            dynamic_results = await loop.run_in_executor(None, _fetch_dynamic_snowball_v3)
+            if dynamic_results:
+                return dynamic_results
+            universe = list(NANOCAP_CORE_UNIVERSE)
 
         def _fetch_all_candidates_batch(tickers: List[str]) -> List[Dict[str, Any]]:
             candidates = []

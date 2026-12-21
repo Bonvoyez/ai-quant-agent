@@ -88,11 +88,20 @@ async def get_preflight_status_dict() -> Dict[str, Any]:
             pass
 
     dry_run = os.getenv("ROTATION_DRY_RUN", "1") != "0"
-    broker = TossInvestService() if not dry_run else MockBroker(initial_cash_usd=500.0)
     try:
-        balance = await broker.get_balance()
+        if dry_run:
+            balance = await MockBroker(initial_cash_usd=500.0).get_balance()
+        else:
+            async with aiohttp.ClientSession() as session:
+                toss = TossInvestService(
+                    session,
+                    os.getenv("TOSS_APP_KEY", ""),
+                    os.getenv("TOSS_APP_SECRET", ""),
+                    os.getenv("TOSS_ACCOUNT_NO", ""),
+                )
+                balance = await toss.get_balance()
     except Exception:
-        balance = 500.0
+        balance = 0.0
 
     return {
         "new_york_time": now_ny.strftime("%Y-%m-%d %H:%M:%S EST"),
