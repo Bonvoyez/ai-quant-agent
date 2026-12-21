@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
+from trade_logger import trade_logger
 from ontology_regime import (
     DEFENSIVE_UNIVERSE,
     MACRO_TICKERS,
@@ -195,6 +196,17 @@ async def enforce_daily_loss_limit(
     st["halted_date"] = today
     sold = True if dry_run else await toss.sell_market_order(ticker)
     if sold:
+        entry_price = float(st.get("entry_price") or 0.0)
+        if not dry_run and entry_price > 0:
+            trade_logger.record_trade_exit(
+                ticker=ticker,
+                entry_price=entry_price,
+                exit_price=live,
+                highest_price=max(entry_price, live),
+                exit_reason="Daily Loss Limit",
+                entry_time=st.get("entry_date") or today,
+                exit_time=today,
+            )
         st["active_ticker"] = None
         st["trading_days_held"] = 0
     _save_state(st, state_file)
@@ -295,6 +307,19 @@ async def run_daily_cycle(toss, telegram, state_file: str = STATE_FILE, settings
             else:
                 sold = await toss.sell_market_order(active_ticker)
                 if sold:
+                    exit_price = await toss.get_realtime_price(active_ticker) or signals.get(active_ticker, {}).get("close", 0.0)
+                    entry_price = float(st.get("entry_price") or 0.0)
+                    entry_date = st.get("entry_date") or today
+                    if entry_price > 0 and exit_price > 0:
+                        trade_logger.record_trade_exit(
+                            ticker=active_ticker,
+                            entry_price=entry_price,
+                            exit_price=exit_price,
+                            highest_price=max(entry_price, exit_price),
+                            exit_reason=reason,
+                            entry_time=entry_date,
+                            exit_time=today,
+                        )
                     actions.append(f"SELL {active_ticker} ({reason})")
                     active_ticker = None
                     days_held = 0

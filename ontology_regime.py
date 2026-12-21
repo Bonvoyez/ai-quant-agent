@@ -4,7 +4,7 @@ from typing import Any, Dict, Optional, Tuple
 import pandas as pd
 
 OFFENSIVE_SECTOR_UNIVERSE = ["SMH", "XLE", "XLF", "XLI"]
-DEFENSIVE_UNIVERSE = ["GLD", "SHY"]
+DEFENSIVE_UNIVERSE = ["GLD", "SGOV", "SHY"]
 MACRO_TICKERS = ["^VIX", "^TNX", "SPY"]
 
 ASSET_ONTOLOGY: Dict[str, Dict[str, Any]] = {
@@ -18,6 +18,7 @@ ASSET_ONTOLOGY: Dict[str, Dict[str, Any]] = {
     "XLF":  {"style": "rate_beneficiary", "rate_sensitivity": +0.15},
     "XLI":  {"style": "industrial_cycle", "rate_sensitivity": +0.05},
     "GLD":  {"style": "safe_haven_gold", "rate_sensitivity": 0.0},
+    "SGOV": {"style": "ultra_short_treasury", "rate_sensitivity": 0.0},
     "SHY":  {"style": "cash_equivalent", "rate_sensitivity": 0.0},
 }
 

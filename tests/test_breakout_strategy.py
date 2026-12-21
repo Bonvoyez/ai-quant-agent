@@ -300,3 +300,65 @@ async def test_snowball_v3_ai_reranking(monkeypatch, tmp_path):
 
     entered = await runner.screen_and_enter([c1, c2])
     assert entered == ["HIGHFACT"]
+
+
+@pytest.mark.asyncio
+async def test_breakout_eod_exit_at_14_50_est(monkeypatch, tmp_path):
+    """Verify that open positions are liquidated at 14:50 EST to respect Toss 1-hour pre-close rule."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from breakout_strategy import ActivePosition
+    from exit_manager import ExitManager
+
+    NEW_YORK = ZoneInfo("America/New_York")
+    storage_file = str(tmp_path / "test_positions_eod.json")
+    broker = DummyBroker()
+    tg = DummyTelegramService()
+    runner = BreakoutStrategyRunner(broker, tg, storage_file=storage_file)
+
+    # 1. Position entered today at 10:00 EST
+    today_ny = datetime.now(NEW_YORK)
+    pos = ActivePosition(
+        ticker="HKD",
+        entry_price=1.00,
+        highest_price=1.02,
+        entry_time=today_ny.replace(hour=10, minute=0, second=0),
+        exit_manager=ExitManager(stop_loss_pct=-3.0),
+    )
+    runner.active_positions["HKD"] = pos
+
+    # Mock current NY time to 14:51 EST
+    mock_now = today_ny.replace(hour=14, minute=51, second=0)
+
+    class MockDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return mock_now
+
+    monkeypatch.setattr("breakout_strategy.datetime", MockDatetime)
+    monkeypatch.setenv("ROTATION_DRY_RUN", "0")
+
+    await runner.run_intraday_exit_loop(poll_interval_seconds=1)
+
+    # Position must have been sold via EOD exit
+    assert "HKD" not in runner.active_positions
+    assert len(broker.orders) == 1
+    assert broker.orders[0][0] == "SELL"
+    assert broker.orders[0][1] == "HKD"
+
+
+def test_exit_manager_breakeven_stop():
+    """Verify that once peak >= +4.0%, dropping back to <= +0.2% triggers BREAKEVEN_STOP."""
+    from exit_manager import ExitManager
+
+    mgr = ExitManager()
+    # Peak +4.5%, currently +2.0% -> HOLD
+    action, _, _ = mgr.evaluate_exit(entry_price=10.0, current_price=10.20, highest_price_since_entry=10.45)
+    assert action == "HOLD"
+
+    # Peak +4.5%, drops to +0.1% -> SELL via BREAKEVEN_STOP
+    action, ratio, reason = mgr.evaluate_exit(entry_price=10.0, current_price=10.01, highest_price_since_entry=10.45)
+    assert action == "SELL"
+    assert ratio == 1.0
+    assert "BREAKEVEN_STOP_TRIGGERED" in reason
+

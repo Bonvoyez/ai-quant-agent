@@ -311,7 +311,7 @@ class BreakoutStrategyRunner:
                 )
             return []
 
-        if not top_picks:
+        if not approved_candidates:
             logger.info("ℹ️ [Breakout Strategy] 0 candidates approved for execution today. Recording screening audit to disk.")
             today = datetime.now(NEW_YORK).date().isoformat()
             if self.telegram and self._notice_date != today:
@@ -339,7 +339,9 @@ class BreakoutStrategyRunner:
                 logger.debug(f"Failed to send AI briefing: {tg_err}")
 
         entered_tickers = []
-        for pick in top_picks:
+        for pick in approved_candidates:
+            if len(self.active_positions) >= self.max_positions:
+                break
             score = pick["score"]
             ticker = pick["ticker"]
             if ticker in self.active_positions:
@@ -430,7 +432,7 @@ class BreakoutStrategyRunner:
 
         return entered_tickers
 
-    async def run_intraday_exit_loop(self, poll_interval_seconds: int = 60):
+    async def run_intraday_exit_loop(self, poll_interval_seconds: int = 15):
         self._monitoring_active = True
         logger.info("📡 [Snowball Strategy] Intraday trailing exit loop started.")
 
@@ -460,12 +462,13 @@ class BreakoutStrategyRunner:
                     )
 
                     # Pure Day-Trading EOD Rule:
-                    # 1. Any time on or after 15:50 EST on entry date (market close)
+                    # 1. Any time on or after 14:50 EST on entry date (Toss Securities enforces that fractional-share orders
+                    #    can only be placed up to 1 hour before market close; exiting at 14:50 EST guarantees fill before 15:00 cutoff)
                     # 2. ANY subsequent calendar day (leftover must be cleared immediately)
                     now_ny = datetime.now(NEW_YORK)
                     is_after_market_close = (
                         pos.entry_time.date() == now_ny.date()
-                        and (now_ny.hour > 15 or (now_ny.hour == 15 and now_ny.minute >= 50))
+                        and (now_ny.hour > 14 or (now_ny.hour == 14 and now_ny.minute >= 50))
                     )
                     is_subsequent_day = (pos.entry_time.date() < now_ny.date())
 
