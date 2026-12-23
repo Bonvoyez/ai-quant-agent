@@ -20,6 +20,12 @@ def test_signal_levels():
     assert target_asset(_closes(200.0, 100.0)) is None
 
 
+def test_trend_needs_two_of_three_averages():
+    # 마지막 값 100이 250일 평균 위에만 있으면(1표) 현금, 150·200일 평균 위에 있으면(2표) 보유.
+    assert target_asset(pd.Series([50.0] * 100 + [130.0] * 149 + [100.0])) is None
+    assert target_asset(pd.Series([300.0] * 50 + [50.0] * 199 + [100.0])) == "QQQ"
+
+
 class Broker:
     def __init__(self):
         self.orders = []

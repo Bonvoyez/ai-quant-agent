@@ -1,9 +1,12 @@
 """
 레버리지 추세 전략 (strategy_mode = "leverage"). 한 번에 한 종목만 보유한다.
 
-- QQQ 종가가 200일 평균 위이고 21일 연환산 변동성 25% 미만: TQQQ (나스닥 3배)
-- 200일 평균 위지만 변동성 25% 이상: QQQ
-- 200일 평균 아래: 현금
+추세는 150·200·250일 평균의 투표로 정한다(2개 이상 위면 상승). 한 숫자를 골라 쓰면
+과거에 우연히 잘 맞은 값에 기대게 되기 때문이다.
+
+- 상승이고 21일 연환산 변동성 25% 미만: TQQQ (나스닥 3배)
+- 상승이지만 변동성 25% 이상: QQQ
+- 그 외: 현금
 
 큰 손실이 가능한 전략이다. 검증 결과와 한계는 `python backtest_leverage.py`로 확인한다.
 """
@@ -30,7 +33,8 @@ logger = logging.getLogger("StockReporter")
 
 SIGNAL = "QQQ"
 LEVERAGED = "TQQQ"
-SMA_DAYS = 200
+SMA_WINDOWS = (150, 200, 250)
+SMA_DAYS = max(SMA_WINDOWS)  # 신호에 필요한 최소 일봉 수
 VOL_DAYS = 21
 VOL_CAP = 0.25
 
@@ -40,7 +44,8 @@ def target_asset(closes: pd.Series) -> Optional[str]:
     closes = closes.dropna()
     if len(closes) < SMA_DAYS:
         raise ValueError(f"Need {SMA_DAYS} bars, got {len(closes)}")
-    if closes.iloc[-1] <= closes.iloc[-SMA_DAYS:].mean():
+    votes = sum(closes.iloc[-1] > closes.iloc[-days:].mean() for days in SMA_WINDOWS)
+    if votes < 2:
         return None
     volatility = closes.iloc[-VOL_DAYS:].pct_change().std() * 252 ** 0.5
     return LEVERAGED if volatility < VOL_CAP else SIGNAL
